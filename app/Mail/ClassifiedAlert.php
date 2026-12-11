@@ -42,7 +42,7 @@ class ClassifiedAlert extends Mailable
     {
         return new Content(
             view: 'mail.alert',
-            with: ['message' => $this->message]
+            with: ['alertMessage' => $this->message]
         );
     }
 

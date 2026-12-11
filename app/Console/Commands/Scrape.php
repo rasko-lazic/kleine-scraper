@@ -443,22 +443,16 @@ class Scrape extends Command
 
             for ($i = 1; $i <= 50; $i++) {
                 $this->line("Fetching Kleinanzeigen page $i...");
-                // The first search page response sets __ka_srp-v3=enabled, which makes every
-                // following search page render in the new layout (utility classes, no .aditem).
-                // Dropping the cookie before each request keeps us on the markup we parse below.
-                $browser->getCookieJar()->expire('__ka_srp-v3');
                 $crawler = $browser->request('GET', "https://www.kleinanzeigen.de/s-spielzeug/gesellschaftsspiele/seite:$i/c23+spielzeug.art_s:gesellschaftsspiele");
-                $adElements = $crawler->filter('article.aditem');
+                $adElements = $crawler->filter('article[data-adid]');
                 if ($adElements->count() === 0) {
                     if ($i === 1) {
                         Mail::to('raskolazic@gmail.com')->send(new ClassifiedAlert('First page of ads is empty'));
                     }
                     $pageTitle = $crawler->filter('title')->count() > 0 ? $crawler->filter('title')->text() : '(no title)';
                     $articleCount = $crawler->filter('article')->count();
-                    $newLayoutCount = $crawler->filter('article[data-adid]')->count();
                     $firstArticleClass = $articleCount > 0 ? $crawler->filter('article')->first()->attr('class') : '(none)';
-                    $msg = "Zero ads on page $i. Page title: \"$pageTitle\". <article> count: $articleCount. First <article> class: \"$firstArticleClass\"."
-                        . ($newLayoutCount > 0 ? " Page served the new SRP layout ($newLayoutCount article[data-adid])." : '');
+                    $msg = "Zero ads on page $i. Page title: \"$pageTitle\". <article> count: $articleCount. First <article> class: \"$firstArticleClass\".";
                     Log::channel('scrape')->info($msg);
                     $this->warn($msg);
                     continue;
@@ -468,47 +462,51 @@ class Scrape extends Command
                 $adElements->each(function (Crawler $node) use ($browser, $gameNames, &$notifications) {
                     $ad = new Classified();
 
-                    $url = $node->filter('.aditem-image > a')->link()->getUri();
+                    $url = $node->filter('a')->link()->getUri();
 
                     if (Classified::where('url', $url)->exists()) return;
 
 
-                    $location = $node->filter('.aditem-main--top--left')->innerText();
+                    // The search page only has utility classes, so elements are found by structure:
+                    // location and time sit next to their icons, the price is the block after the title.
+                    $location = $node->filter('svg[data-title="locationOutline"] + span')->text('');
                     preg_match('/^(\d+)\s(.+)/', $location, $locationBreakdown);
-                    $fullPrice = $node->filter('.aditem-main--middle--price-shipping--price')->innerText();
+                    $fullPrice = $node->filter('h3 ~ div p')->text('');
                     preg_match('/^(\d+)\s(.+)/', $fullPrice, $priceBreakdown);
-                    $fullTime = $node->filter('.aditem-main--top--right')->innerText();
+                    $fullTime = $node->filter('svg[data-title="calendarOutline"] + span')->text('');
                     preg_match('/^(.+)\s(\d{2}):(\d{2})/', $fullTime, $timeBreakdown);
                     $time = now()->setTime($timeBreakdown[2] ?? null, $timeBreakdown[3] ?? null)->toDateTime();
 
                     $fullAd = $browser->request('GET', $url);
-                    $fullAd->filter('.addetailslist--detail')->each(function (Crawler $detailsNode) use (&$ad) {
-                        if ($detailsNode->innerText() === 'Zustand') {
-                            $ad->condition = $detailsNode->filter('.addetailslist--detail--value')->innerText();
+                    // Ad pages are served in two layouts; the ids below exist in both.
+                    $fullAd->filter('#viewad-details li')->each(function (Crawler $detailsNode) use (&$ad) {
+                        if (str_starts_with($detailsNode->text(), 'Zustand')) {
+                            $ad->condition = $detailsNode->filter('span')->last()->text();
                         }
                     });
-                    $title = $node->filter('.text-module-begin > *')->first()->innerText();
+                    $title = $node->filter('h3 a')->text();
                     $description = $fullAd->filter('#viewad-description-text');
                     $description = $description->count() === 0 ? '' : $description->innerText();
 
-                    $profile = $fullAd->filter('.userprofile-vip > a');
+                    // First profile link is the avatar with initials, the second one carries the name.
+                    $profile = $fullAd->filter('#viewad-contact a[href*="userId"]')->eq(1);
 
                     $ad->title = $title;
                     $ad->description = $description;
                     $ad->date = $time;
                     $ad->price = $priceBreakdown[1] ?? null;
                     $ad->full_price = $fullPrice;
-                    $fullAddress = $fullAd->filter('.boxedarticle--details--full');
+                    $fullAddress = $fullAd->filter('#viewad-locality');
                     $ad->full_address = $fullAddress->count() === 0 ? '' : $fullAddress->text();
                     $ad->zipcode = $locationBreakdown[1] ?? null;
                     $ad->city = $locationBreakdown[2] ?? null;
                     $ad->seller = $profile->count() === 0 ? null : $profile->link()->getUri();
-                    $ad->seller_name = $profile->count() === 0 ? null : $profile->innerText();
+                    $ad->seller_name = $profile->count() === 0 ? null : $profile->text();
                     $ad->negotiable = stripos($fullPrice, 'VB') !== false;
-                    $ad->top_promotion = $node->filter('.badge-topad')->count() > 0 ||
-                        $node->filter('.is-topad')->count() > 0;
-                    $ad->shipping_possible = $node->filter('.icon-package')->count() > 0;
-                    $ad->buy_directly = $node->filter('.icon-send-money')->count() > 0;
+                    // Top ads have no marker of their own, only a "TOP" badge svg placed before the article.
+                    $ad->top_promotion = $node->previousAll()->filter('svg')->count() > 0;
+                    $ad->shipping_possible = in_array('Versand möglich', $node->filter('[data-dhl-promotion]')->each(fn (Crawler $badge) => $badge->text()));
+                    $ad->buy_directly = $node->filter('svg[data-title="sendMoneyOutline"]')->count() > 0;
                     $ad->url = $url;
 
                     foreach (['english', 'englische', "kickstarter", "gamefound"] as $string) {
