@@ -441,6 +441,7 @@ class Scrape extends Command
             $gameNames = array_merge($gameNames, $aliases);
             $this->line('Wishlist loaded. Total game names: ' . count($gameNames));
 
+            $pagesWithoutNewAds = 0;
             for ($i = 1; $i <= 50; $i++) {
                 $this->line("Fetching Kleinanzeigen page $i...");
                 $crawler = $browser->request('GET', "https://www.kleinanzeigen.de/s-spielzeug/gesellschaftsspiele/seite:$i/c23+spielzeug.art_s:gesellschaftsspiele");
@@ -459,7 +460,8 @@ class Scrape extends Command
                 }
 
                 $this->line("Page $i: found {$adElements->count()} ads.");
-                $adElements->each(function (Crawler $node) use ($browser, $gameNames, &$notifications) {
+                $newAds = 0;
+                $adElements->each(function (Crawler $node) use ($browser, $gameNames, &$notifications, &$newAds) {
                     $ad = new Classified();
 
                     $url = $node->filter('a')->link()->getUri();
@@ -472,10 +474,19 @@ class Scrape extends Command
                     $location = $node->filter('svg[data-title="locationOutline"] + span')->text('');
                     preg_match('/^(\d+)\s(.+)/', $location, $locationBreakdown);
                     $fullPrice = $node->filter('h3 ~ div p')->text('');
-                    preg_match('/^(\d+)\s(.+)/', $fullPrice, $priceBreakdown);
+                    preg_match('/^([\d.]+)\s/', $fullPrice, $priceBreakdown);
                     $fullTime = $node->filter('svg[data-title="calendarOutline"] + span')->text('');
-                    preg_match('/^(.+)\s(\d{2}):(\d{2})/', $fullTime, $timeBreakdown);
-                    $time = now()->setTime($timeBreakdown[2] ?? null, $timeBreakdown[3] ?? null)->toDateTime();
+                    // Shown as "Heute, 18:34", "Gestern, 20:15" or "09.12.2026", in German local time.
+                    $time = now('Europe/Berlin')->startOfDay();
+                    if (preg_match('/^(\d{2})\.(\d{2})\.(\d{4})/', $fullTime, $dateBreakdown)) {
+                        $time->setDate((int) $dateBreakdown[3], (int) $dateBreakdown[2], (int) $dateBreakdown[1]);
+                    } elseif (str_starts_with($fullTime, 'Gestern')) {
+                        $time->subDay();
+                    }
+                    if (preg_match('/(\d{2}):(\d{2})/', $fullTime, $timeBreakdown)) {
+                        $time->setTime((int) $timeBreakdown[1], (int) $timeBreakdown[2]);
+                    }
+                    $time = $time->toDateTime();
 
                     $fullAd = $browser->request('GET', $url);
                     // Ad pages are served in two layouts; the ids below exist in both.
@@ -486,7 +497,7 @@ class Scrape extends Command
                     });
                     $title = $node->filter('h3 a')->text();
                     $description = $fullAd->filter('#viewad-description-text');
-                    $description = $description->count() === 0 ? '' : $description->innerText();
+                    $description = $description->count() === 0 ? '' : $description->text();
 
                     // First profile link is the avatar with initials, the second one carries the name.
                     $profile = $fullAd->filter('#viewad-contact a[href*="userId"]')->eq(1);
@@ -494,7 +505,8 @@ class Scrape extends Command
                     $ad->title = $title;
                     $ad->description = $description;
                     $ad->date = $time;
-                    $ad->price = $priceBreakdown[1] ?? null;
+                    // Thousands are written with a dot ("1.200 €").
+                    $ad->price = isset($priceBreakdown[1]) ? str_replace('.', '', $priceBreakdown[1]) : null;
                     $ad->full_price = $fullPrice;
                     $fullAddress = $fullAd->filter('#viewad-locality');
                     $ad->full_address = $fullAddress->count() === 0 ? '' : $fullAddress->text();
@@ -511,7 +523,7 @@ class Scrape extends Command
 
                     foreach (['english', 'englische', "kickstarter", "gamefound"] as $string) {
                         if (stripos($description, $string) !== false || stripos($title, $string) !== false) {
-                            $notifications[] = [
+                            $notifications[$ad->url] = [
                                 'title' => $ad->title,
                                 'url' => $ad->url
                             ];
@@ -522,8 +534,9 @@ class Scrape extends Command
 
                     foreach ($gameNames as $name) {
 //                        if (levenshtein($ad->title, $name, 1, 1, 0) < 5) {
-                        if (stripos($ad->title, $name) !== false) {
-                            $notifications[] = [
+                        // Whole-word match, so that "EGO" does not match "Lego".
+                        if (preg_match('/(?<![\p{L}\p{N}])' . preg_quote($name, '/') . '(?![\p{L}\p{N}])/iu', $ad->title)) {
+                            $notifications[$ad->url] = [
                                 'title' => $ad->title,
                                 'url' => $ad->url
                             ];
@@ -533,10 +546,18 @@ class Scrape extends Command
                     }
 
                     $ad->save();
+                    $newAds++;
 
                     $microseconds = rand(1000000, 2000000);
                     usleep($microseconds);
                 });
+
+                // Ads are listed newest first, so two pages in a row without new ads means we caught up.
+                $pagesWithoutNewAds = $newAds === 0 ? $pagesWithoutNewAds + 1 : 0;
+                if ($pagesWithoutNewAds === 2) {
+                    $this->line("No new ads on the last two pages, stopping at page $i.");
+                    break;
+                }
             }
 
             if (count($notifications) > 0) {
@@ -547,9 +568,14 @@ class Scrape extends Command
             Log::channel('scrape')->info($msg);
             $this->info($msg);
         } catch (\Throwable $e) {
-            Mail::to('raskolazic@gmail.com')->send(new ClassifiedAlert());
-            Log::channel('scrape')->info("Finished scraping due to error");
-            $this->error("Scrape failed: {$e->getMessage()}");
+            $msg = "Scrape failed: {$e->getMessage()}";
+            Log::channel('scrape')->error($msg);
+            $this->error($msg);
+            try {
+                Mail::to('raskolazic@gmail.com')->send(new ClassifiedAlert($msg));
+            } catch (\Throwable $mailError) {
+                Log::channel('scrape')->error("Could not send the alert email: {$mailError->getMessage()}");
+            }
             throw $e;
         }
     }
